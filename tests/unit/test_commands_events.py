@@ -3,7 +3,12 @@ from __future__ import annotations
 import pytest
 from pydantic import ValidationError
 
-from kama_claude.core.bus.commands import PingCommand, PongResult
+from kama_claude.core.bus.commands import (
+    CoreShutdownCommand,
+    CoreShutdownResult,
+    PingCommand,
+    PongResult,
+)
 from kama_claude.core.bus.events import CoreStartedEvent
 
 
@@ -37,6 +42,18 @@ def test_pong_result_roundtrip() -> None:
     pong2 = PongResult.model_validate(pong.model_dump())
     assert pong2.server_version == "0.0.1"
     assert pong2.uptime_ms == 42
+
+
+def test_core_shutdown_command_roundtrip() -> None:
+    cmd = CoreShutdownCommand()
+    cmd2 = CoreShutdownCommand.model_validate_json(cmd.model_dump_json())
+    assert cmd2.type == "core.shutdown"
+
+
+def test_core_shutdown_result_roundtrip() -> None:
+    result = CoreShutdownResult()
+    result2 = CoreShutdownResult.model_validate(result.model_dump())
+    assert result2.status == "shutting_down"
 
 
 # 功能：验证 CoreStartedEvent 序列化往返后 listen_addr 和 type 字段正确保留

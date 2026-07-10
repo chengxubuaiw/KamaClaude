@@ -17,6 +17,8 @@ import kama_claude
 from kama_claude.core.bus.commands import (
     AgentRunCommand,
     AgentRunResult,
+    CoreShutdownCommand,
+    CoreShutdownResult,
     EventSubscribeCommand,
     EventSubscribeResult,
     PermissionRespondCommand,
@@ -67,6 +69,8 @@ class CoreApp:
         self._sessions: SessionManager | None = None
         self._permission_manager: PermissionManager | None = None
         self._mcp_manager: McpServerManager | None = None
+        self._shutdown: asyncio.Event | None = None
+        self._fallback_signal_handlers: list[tuple[signal.Signals, Any]] = []
 
     # 处理 core.ping 请求，返回服务版本、运行时长和接收时间
     async def _ping_handler(self, params: dict[str, Any]) -> PongResult:
@@ -154,6 +158,12 @@ class CoreApp:
         await self._sessions.close(cmd.session_id)
         return SessionCloseResult(status="closed")
 
+    async def _shutdown_handler(self, params: dict[str, Any]) -> CoreShutdownResult:
+        CoreShutdownCommand.model_validate(params)
+        logger.info("core.shutdown requested")
+        self._request_shutdown("rpc")
+        return CoreShutdownResult()
+
     # 注册客户端事件订阅，可选先回放 events.jsonl 历史再接收实时流
     async def _subscribe_handler(self, params: dict[str, Any]) -> EventSubscribeResult:
         cmd = EventSubscribeCommand.model_validate(params)
@@ -205,91 +215,153 @@ class CoreApp:
             await writer.drain()
         return count
 
+    def _request_shutdown(self, source: str) -> None:
+        if self._shutdown is None or self._shutdown.is_set():
+            return
+        logger.info("shutdown requested source=%s", source)
+        self._shutdown.set()
+
+    def _install_signal_handlers(
+        self,
+        loop: asyncio.AbstractEventLoop,
+    ) -> list[signal.Signals]:
+        installed: list[signal.Signals] = []
+        signals = [signal.SIGINT, signal.SIGTERM]
+        sigbreak = getattr(signal, "SIGBREAK", None)
+        if sigbreak is not None:
+            signals.append(sigbreak)
+
+        for sig in signals:
+            try:
+                loop.add_signal_handler(sig, self._request_shutdown, sig.name)
+                installed.append(sig)
+            except (NotImplementedError, RuntimeError):
+                try:
+                    previous = signal.getsignal(sig)
+
+                    def _handler(
+                        signum: int,
+                        _frame: Any,
+                        *,
+                        signame: str = sig.name,
+                    ) -> None:
+                        loop.call_soon_threadsafe(self._request_shutdown, signame)
+
+                    signal.signal(sig, _handler)
+                    self._fallback_signal_handlers.append((sig, previous))
+                except (OSError, RuntimeError, ValueError):
+                    logger.debug("signal handler unavailable for %s", sig.name)
+        return installed
+
+    def _restore_signal_handlers(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        signals: list[signal.Signals],
+    ) -> None:
+        for sig in signals:
+            loop.remove_signal_handler(sig)
+        for sig, previous in self._fallback_signal_handlers:
+            signal.signal(sig, previous)
+        self._fallback_signal_handlers.clear()
+
     # 启动守护进程：加载配置、初始化日志、启动 trace、启动 TCP 服务器，并等待退出信号
     async def run(self) -> None:
         self._start_time = time.monotonic()
         self._config = get_config()
         setup_logging(self._config)
+        server: SocketServer | None = None
+        loop: asyncio.AbstractEventLoop | None = None
+        installed_signal_handlers: list[signal.Signals] = []
 
-        if self._config.trace.enabled:
-            trace_path = Path(self._config.trace.file).expanduser()
-            self._trace = TraceWriter(trace_path)
-            await self._trace.start()
-            self._bus.subscribe(self._trace_event_handler)
+        try:
+            if self._config.trace.enabled:
+                trace_path = Path(self._config.trace.file).expanduser()
+                self._trace = TraceWriter(trace_path)
+                await self._trace.start()
+                self._bus.subscribe(self._trace_event_handler)
 
-        policy_file = Path("~/.kama/policy.toml").expanduser()
-        self._permission_manager = PermissionManager(
-            policy_file=policy_file,
-            timeout_s=self._config.permission.timeout_s,
-        )
-        logger.info(
-            "permission manager: timeout_s=%.1f  persistent=%d entries",
-            self._config.permission.timeout_s,
-            len(load_policy_file(policy_file)),
-        )
+            policy_file = Path("~/.kama/policy.toml").expanduser()
+            self._permission_manager = PermissionManager(
+                policy_file=policy_file,
+                timeout_s=self._config.permission.timeout_s,
+            )
+            logger.info(
+                "permission manager: timeout_s=%.1f  persistent=%d entries",
+                self._config.permission.timeout_s,
+                len(load_policy_file(policy_file)),
+            )
 
-        self._broadcaster = IpcEventBroadcaster(trace=self._trace)
-        self._bus.subscribe(self._broadcaster.handle)
-        sessions_root = Path("~/.kama/sessions").expanduser()
-        store = SessionStore(sessions_root)
-        assert self._config is not None
-        compact_provider = AnthropicProvider(self._config.llm.default_model)
+            self._broadcaster = IpcEventBroadcaster(trace=self._trace)
+            self._bus.subscribe(self._broadcaster.handle)
+            sessions_root = Path("~/.kama/sessions").expanduser()
+            store = SessionStore(sessions_root)
+            assert self._config is not None
+            compact_provider = AnthropicProvider(self._config.llm.default_model)
 
-        self._mcp_manager = McpServerManager()
-        if self._config.mcp.servers:
-            logger.info("mcp: starting %d server(s)", len(self._config.mcp.servers))
-            await self._mcp_manager.start_all(self._config.mcp.servers)
+            self._mcp_manager = McpServerManager()
+            if self._config.mcp.servers:
+                logger.info("mcp: starting %d server(s)", len(self._config.mcp.servers))
+                await self._mcp_manager.start_all(self._config.mcp.servers)
 
-        self._sessions = SessionManager(
-            store,
-            runner_factory=lambda: AgentRunner(
-                self._config,  # type: ignore[arg-type]
+            self._sessions = SessionManager(
+                store,
+                runner_factory=lambda: AgentRunner(
+                    self._config,  # type: ignore[arg-type]
+                    bus=self._bus,
+                    trace=self._trace,
+                    permission_manager=self._permission_manager,
+                    mcp_manager=self._mcp_manager,
+                ),
                 bus=self._bus,
+                provider=compact_provider,
+            )
+
+            server = SocketServer(
+                self._config.host,
+                self._config.port,
+                self._broadcaster,
                 trace=self._trace,
-                permission_manager=self._permission_manager,
-                mcp_manager=self._mcp_manager,
-            ),
-            bus=self._bus,
-            provider=compact_provider,
-        )
+            )
+            server.register("core.ping", self._ping_handler)
+            server.register("core.shutdown", self._shutdown_handler)
+            server.register("agent.run", self._agent_run_handler)
+            server.register("event.subscribe", self._subscribe_handler)
+            server.register("session.create", self._session_create_handler)
+            server.register("session.send_message", self._session_send_handler)
+            server.register("session.get_history", self._session_history_handler)
+            server.register("session.close", self._session_close_handler)
+            server.register("permission.respond", self._permission_respond_handler)
+            server.register("session.compact", self._session_compact_handler)
 
-        server = SocketServer(
-            self._config.host,
-            self._config.port,
-            self._broadcaster,
-            trace=self._trace,
-        )
-        server.register("core.ping", self._ping_handler)
-        server.register("agent.run", self._agent_run_handler)
-        server.register("event.subscribe", self._subscribe_handler)
-        server.register("session.create", self._session_create_handler)
-        server.register("session.send_message", self._session_send_handler)
-        server.register("session.get_history", self._session_history_handler)
-        server.register("session.close", self._session_close_handler)
-        server.register("permission.respond", self._permission_respond_handler)
-        server.register("session.compact", self._session_compact_handler)
+            addr = await server.start()
+            logger.info("kama-core %s listening addr=%s", kama_claude.__version__, addr)
+            logger.info("config: %s", self._config)
 
-        addr = await server.start()
-        logger.info("kama-core %s listening addr=%s", kama_claude.__version__, addr)
-        logger.info("config: %s", self._config)
+            loop = asyncio.get_running_loop()
+            self._shutdown = asyncio.Event()
+            installed_signal_handlers = self._install_signal_handlers(loop)
 
-        loop = asyncio.get_running_loop()
-        shutdown = asyncio.Event()
-        loop.add_signal_handler(signal.SIGINT, shutdown.set)
-        loop.add_signal_handler(signal.SIGTERM, shutdown.set)
+            try:
+                await self._shutdown.wait()
+                await asyncio.sleep(0)
+            except KeyboardInterrupt:
+                logger.info("shutdown requested source=keyboardinterrupt")
+        finally:
+            self._shutdown = None
+            if loop is not None:
+                self._restore_signal_handlers(loop, installed_signal_handlers)
 
-        await shutdown.wait()
-
-        logger.info("shutting down")
-        for run_task in list(self._running_runs):
-            run_task.cancel()
-        if self._running_runs:
-            await asyncio.gather(*self._running_runs, return_exceptions=True)
-        if self._mcp_manager is not None:
-            await self._mcp_manager.stop_all()
-        await server.stop()
-        if self._trace is not None:
-            await self._trace.stop()
+            logger.info("shutting down")
+            for run_task in list(self._running_runs):
+                run_task.cancel()
+            if self._running_runs:
+                await asyncio.gather(*self._running_runs, return_exceptions=True)
+            if self._mcp_manager is not None:
+                await self._mcp_manager.stop_all()
+            if server is not None:
+                await server.stop()
+            if self._trace is not None:
+                await self._trace.stop()
 
 
 # 同步入口：启动 CoreApp 事件循环
